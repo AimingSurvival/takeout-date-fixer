@@ -34,9 +34,9 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".3gp", ".mts", ".m2ts",
              ".wmv", ".mpg", ".mpeg", ".webm", ".mp", ".mv"}
@@ -132,22 +132,48 @@ def _exif_from_tiff(t):
             if e + 12 > len(t):
                 break
             tag, typ, cnt = rd(e, 2), rd(e + 2, 2), rd(e + 4, 4)
-            if typ == 2 and cnt >= 19:                      # ASCII date string
-                vo = rd(e + 8, 4)
-                out[tag] = t[vo:vo + 19].decode("ascii", "ignore")
+            if typ == 2 and 0 < cnt < 64:                   # ASCII (dates, offsets)
+                vo = e + 8 if cnt <= 4 else rd(e + 8, 4)
+                out[tag] = t[vo:vo + cnt].split(b"\x00")[0].decode("ascii", "ignore")
             elif typ == 4 and cnt == 1:
                 out[tag] = rd(e + 8, 4)
         return out
 
     i0 = ifd(rd(4, 4))
     ex = ifd(i0[0x8769]) if isinstance(i0.get(0x8769), int) else {}
-    for val in (ex.get(0x9003), ex.get(0x9004), i0.get(0x0132)):
-        if isinstance(val, str) and not val.startswith("0000"):
+    # (date, its OffsetTime* tag): DateTimeOriginal, CreateDate, ModifyDate
+    for val, off in ((ex.get(0x9003), ex.get(0x9011)), (ex.get(0x9004), ex.get(0x9012)),
+                     (i0.get(0x0132), ex.get(0x9010))):
+        if isinstance(val, str) and len(val) >= 19 and not val.startswith("0000"):
             try:
-                return int(datetime.strptime(val, "%Y:%m:%d %H:%M:%S").timestamp())
+                dt = datetime.strptime(val[:19], "%Y:%m:%d %H:%M:%S")
+                tz = parse_offset(off)
+                if tz is not None:           # the file says which timezone it is in
+                    return int(dt.replace(tzinfo=tz).timestamp()), off.strip()
+                return int(dt.timestamp()), None   # no offset: this computer's local time
             except (ValueError, OverflowError, OSError):
                 pass
     return None
+
+
+OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
+
+
+def parse_offset(s):
+    """'+05:30' -> timezone(+5:30); anything else -> None."""
+    m = OFFSET_RE.match(s.strip()) if isinstance(s, str) else None
+    if not m:
+        return None
+    mins = int(m.group(2)) * 60 + int(m.group(3))
+    if mins > 14 * 60:
+        return None
+    return timezone(timedelta(minutes=-mins if m.group(1) == "-" else mins))
+
+
+def local_offset(ts):
+    """This computer's UTC offset at `ts`, as '+05:30'."""
+    z = datetime.fromtimestamp(ts).astimezone().strftime("%z") or "+0000"
+    return f"{z[:3]}:{z[3:5]}"
 
 
 def read_exif_date(path):
@@ -173,8 +199,16 @@ def read_exif_date(path):
             break
         seglen = int.from_bytes(data[i + 2:i + 4], "big")
         if marker == 0xE1 and data[i + 4:i + 10] == b"Exif\x00\x00":
-            ts = _exif_from_tiff(data[i + 10:i + 2 + seglen])
-            return _meta(ts, local=True, from_exif=True) if ts else None
+            r = _exif_from_tiff(data[i + 10:i + 2 + seglen])
+            if not r:
+                return None
+            ts, off = r
+            meta = _meta(ts, local=True, from_exif=True)
+            # Stamped as UTC (+00:00, e.g. by fix_takeout_dates 1.x) on a computer that
+            # isn't on UTC: galleries would show the UTC clock time. Worth rewriting.
+            if off in ("+00:00", "+0000") and local_offset(ts) != "+00:00":
+                meta["utc_stamped"] = True
+            return meta
         i += 2 + seglen
     return None
 
@@ -345,6 +379,24 @@ def build_global_index(meta_cache):
     return idx
 
 
+def name_beats_json(name, meta):
+    """Google's JSON date is sometimes the *upload* time (WhatsApp files, old
+    backups) or off by hours (some videos). A date in the filename wins when:
+      * the name has date AND time (IMG_20250906_105541) and differs by > 5 min, or
+      * the name has only a date (IMG-20220806-WA0000) and the JSON is more than
+        36 h LATER (upload time; an earlier JSON date is kept - it is the original).
+    Returns the JSON meta with the filename's time (GPS kept), or None."""
+    m = NAME_DT.search(name)
+    nm = date_from_filename(name) or date_from_filename_extra(name)
+    if not nm or not nm.get("local"):
+        return None
+    full = (m is not None and m.group(4) is not None) or (m is None and YYMMDD_RE.search(name))
+    d = meta["ts"] - nm["ts"]
+    if (full and abs(d) > 300) or (not full and d > 36 * 3600):
+        return dict(meta, ts=nm["ts"], local=True)
+    return None
+
+
 def global_meta(name, gindex):
     """JSON from ANY folder by original title, only when unambiguous."""
     for cand in candidates_for(name):
@@ -401,18 +453,18 @@ EXIFTOOL = "exiftool"
 
 
 def exif_args(path, meta):
-    ext = ext_of(path)
-    is_video = ext in VIDEO_EXT
-    if meta.get("local") and not is_video:
-        dt = datetime.fromtimestamp(meta["ts"]).strftime("%Y:%m:%d %H:%M:%S")
-        return [f"-AllDates={dt}"]
-    dt = datetime.fromtimestamp(meta["ts"], tz=timezone.utc).strftime("%Y:%m:%d %H:%M:%S")
+    ts = meta["ts"]
+    is_video = ext_of(path) in VIDEO_EXT
     if is_video:          # QuickTime dates are UTC by spec
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y:%m:%d %H:%M:%S")
         args = [f"-QuickTime:CreateDate={dt}", f"-QuickTime:ModifyDate={dt}",
                 f"-QuickTime:MediaCreateDate={dt}", f"-QuickTime:MediaModifyDate={dt}",
                 f"-QuickTime:TrackCreateDate={dt}", f"-QuickTime:TrackModifyDate={dt}"]
-    else:
-        args = [f"-AllDates={dt}", "-OffsetTimeOriginal=+00:00", "-OffsetTime=+00:00"]
+    else:                 # EXIF: local wall-clock time + its UTC offset, so galleries
+        dt = datetime.fromtimestamp(ts).strftime("%Y:%m:%d %H:%M:%S")   # show 19:44, not 14:14
+        off = local_offset(ts)
+        args = [f"-AllDates={dt}", f"-OffsetTimeOriginal={off}",
+                f"-OffsetTimeDigitized={off}", f"-OffsetTime={off}"]
     lat, lon = meta.get("lat") or 0.0, meta.get("lon") or 0.0
     if lat or lon:
         if is_video:
@@ -552,7 +604,7 @@ def exif_from_mtime(root, dry_run, workers):
 
 def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=False,
         delete_json=False, workers=None, verbose=True, write_unmatched=True,
-        exif_wanted=None):
+        exif_wanted=None, skip_unchanged=False):
     """Restore dates under `root` (already passed through long_path_root).
     exif_wanted: EXIF was requested (even if ExifTool turned out unusable).
     Returns a summary dict; 'exif_ok' is False if EXIF was wanted but not written."""
@@ -565,6 +617,7 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
     gindex = build_global_index(meta_cache)
 
     counts, unmatched, exif_jobs, used_json = {}, [], [], set()
+    skipped_unchanged = 0
     total = fixed = json_total = json_orphans = 0
 
     for folder, media, jsons, _other in tree:
@@ -586,6 +639,12 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
                     meta, source = (date_from_filename(f) or date_from_filename_extra(f)), "filename"
                 if not meta and folder_year:
                     meta, source = date_from_folder_year(folder), "folder-year"
+            if meta and source.startswith("json") and filename_dates:
+                better = name_beats_json(f, meta)
+                if better:
+                    if source == "json":
+                        used_json.add(os.path.join(folder, jname))   # still consumed
+                    meta, source = better, "filename-over-json"
             if not meta:
                 unmatched.append(show(path))
                 continue
@@ -598,19 +657,34 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
                     when = datetime.fromtimestamp(meta["ts"]).strftime("%Y-%m-%d %H:%M:%S")
                     print(f"[dry:{source}] {show(path)}  ->  {when}")
                 continue
+            unchanged = False
+            if skip_unchanged:
+                try:
+                    unchanged = abs(os.path.getmtime(path) - meta["ts"]) <= 2
+                except OSError:
+                    pass
+                if unchanged and source != "exif-in-file":    # date right, but inside
+                    em = read_exif_date(path)                 # still stamped as UTC?
+                    if em and em.get("utc_stamped"):
+                        unchanged = False
             try:
                 apply_fs_time(path, meta["ts"])
             except OSError as e:
                 print(f"! Could not set date on {show(path)}: {e}")
                 continue
-            if use_exif and source != "exif-in-file":
-                exif_jobs.append((path, meta))
+            if use_exif and (source != "exif-in-file" or meta.get("utc_stamped")):
+                if unchanged and not meta.get("utc_stamped"):
+                    skipped_unchanged += 1
+                else:
+                    exif_jobs.append((path, meta))
 
         meta_json = [j for j in jsons if j.lower() != "metadata.json"]
         json_total += len(meta_json)
         json_orphans += sum(1 for j in meta_json if j not in claimed)
 
     exif_ok = not (exif_wanted and not use_exif)   # requested but ExifTool unusable
+    if skipped_unchanged:
+        print(f"Skipped EXIF for {skipped_unchanged} files whose date was already right.")
     if exif_jobs:
         print(f"Writing EXIF for {len(exif_jobs)} files...")
         if run_exiftool(exif_jobs, workers) < 0.9 * len(exif_jobs):
@@ -642,7 +716,8 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
 
     print(f"\nMedia files found      : {total}")
     print(f"Dates restored         : {fixed}{' (dry run)' if dry_run else ''}")
-    for k in ("json", "json-other-folder", "exif-in-file", "filename", "folder-year"):
+    for k in ("json", "json-other-folder", "filename-over-json", "exif-in-file", "filename",
+              "folder-year"):
         if counts.get(k):
             print(f"   from {k:<18}: {counts[k]}")
     print(f"Still no date source   : {len(unmatched)}"
@@ -669,6 +744,9 @@ def add_common_args(ap):
                     help="don't fall back to dates found in filenames when no JSON matches")
     ap.add_argument("--folder-year", action="store_true",
                     help="LAST RESORT: files in 'Photos from YYYY' with no other date get YYYY-01-01")
+    ap.add_argument("--skip-unchanged", action="store_true",
+                    help="re-runs: don't rewrite EXIF of files whose modified date already "
+                         "equals the restored date (only if an earlier --exif run wrote them)")
 
 
 def main():
@@ -694,7 +772,7 @@ def main():
     run(root, dry_run=args.dry_run, use_exif=use_exif and not args.dry_run,
         filename_dates=not args.no_filename_dates, folder_year=args.folder_year,
         delete_json=args.delete_json, workers=args.jobs, verbose=not args.quiet,
-        exif_wanted=exif_wanted)
+        exif_wanted=exif_wanted, skip_unchanged=args.skip_unchanged)
 
 
 if __name__ == "__main__":

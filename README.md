@@ -90,8 +90,27 @@ In order of trust:
 
 Files with no source are listed in `unmatched.txt`.
 
-Time zones: Google's JSON times are UTC and are written as UTC (`+00:00`).
-Dates parsed from filenames are your camera's local time and are treated that way.
+**Filename beats a wrong JSON date.** Google's JSON is sometimes the *upload*
+time, not the capture time (typical for WhatsApp files and old backups, where
+hundreds of files share one backup day), and some videos are off by hours. So
+when the filename has a date, it wins over the JSON if:
+
+* the name has a date **and** time (`IMG_20250906_105541`) and the JSON differs by more than 5 minutes, or
+* the name has only a date (`IMG-20220806-WA0000`) and the JSON is more than 36 hours **later**.
+  An earlier JSON date is kept, because that's the original.
+
+GPS from the JSON is still used. These files are counted as `filename-over-json`.
+
+**Time zones.** Google's JSON times are UTC. Photos get the date written as
+*local* wall-clock time plus your computer's UTC offset (e.g. `19:44:43` with
+`OffsetTimeOriginal=+05:30`), so galleries show the time you took the photo.
+Videos get UTC, as the QuickTime format requires. Dates in filenames are treated
+as local time. When reading a date already inside a JPEG, its `OffsetTime*` tag
+is honoured.
+
+Photos that version 1.x stamped as UTC (`+00:00`) on a computer that isn't on UTC
+showed the wrong clock time in galleries. With `--exif`, version 2.1 rewrites
+them to local time automatically.
 
 ## Options
 
@@ -102,6 +121,7 @@ Dates parsed from filenames are your camera's local time and are treated that wa
 | `--exiftool PATH` | Use this ExifTool (implies `--exif`) |
 | `--jobs N` | Run N ExifTool processes in parallel (default: up to 4) |
 | `--quiet` | Dry run: print only the summary, not every file |
+| `--skip-unchanged` | Re-runs: don't rewrite EXIF for files whose modified date already equals the restored date (UTC-stamped photos are still fixed) |
 | `--folder-year` | Last-resort year from `Photos from YYYY` folders |
 | `--no-filename-dates` | Don't fall back to dates in filenames |
 | `--delete-json` | Delete used JSON sidecars when done (guarded, see above) |
