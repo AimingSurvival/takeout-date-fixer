@@ -199,7 +199,8 @@ def main():
                       filename_dates=not args.no_filename_dates,
                       folder_year=args.folder_year, workers=args.jobs,
                       verbose=False, write_unmatched=False,
-                      exif_wanted=exif_wanted and not dry)
+                      exif_wanted=exif_wanted and not dry,
+                      skip_unchanged=args.skip_unchanged)
         unmatched = res["unmatched"]
         if not dry and res["fixed"] == 0 and res["total"] > 0:
             sys.exit("No dates could be restored - stopping before anything is deleted.")
