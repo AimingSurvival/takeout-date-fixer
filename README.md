@@ -51,13 +51,38 @@ if you asked for `--exif` and ExifTool didn't write the files. Deleting is
 permanent and the JSON is the only copy of GPS data, descriptions and favourites,
 so keep your original Takeout zips until you've checked the result.
 
+## Make a clean folder to re-upload to Google Photos
+
+`prepare_for_upload.py` (keep it next to `fix_takeout_dates.py`) restores the
+dates and then strips the folder down to photos and videos only:
+
+1. Restores dates (same options as above, including `--exif`).
+2. Deletes every `.json`, `metadata.json`, leftover `*_exiftool_tmp` files,
+   `unmatched.txt`, `Thumbs.db`, `desktop.ini`, `.DS_Store` and any other non-media file.
+3. Renames Pixel motion clips (`.MV` / `.MP`, really MP4) to `.mp4` so Google Photos
+   accepts them (`--keep-ext` to skip).
+4. Removes empty folders.
+5. Optional: `--dedupe` deletes byte-identical copies (Takeout puts the same photo in
+   `Photos from YYYY` *and* in album folders); `--drop-edited` deletes `-edited`
+   copies when the original is in the same folder.
+
+```bash
+python prepare_for_upload.py "D:\Takeout\Google Photos" --dry-run --dedupe
+python prepare_for_upload.py "D:\Takeout\Google Photos" --dedupe --exif --exiftool "D:\Tools\exiftool\exiftool.exe"
+```
+
+It asks you to type `yes` before deleting (`--yes` skips that), stops without
+deleting anything if `--exif` was requested and ExifTool failed, and writes
+`upload_prep_report.txt` next to the folder (not inside it) listing what was
+deleted and which files still have no date. Deleting is permanent.
+
 ## Where each date comes from
 
 In order of trust:
 
 | # | Source | Notes |
 |---|--------|-------|
-| 1 | JSON next to the file | Handles `.supplemental-metadata.json`, names truncated by Google, `(1)` duplicates, `-edited` copies, Live Photo videos |
+| 1 | JSON next to the file | Handles `.supplemental-metadata.json`, names truncated by Google, `(1)` duplicates, `-edited` copies, Live Photo videos, Pixel `.MV`/`.MP` motion clips |
 | 2 | JSON in another folder | Matched by the original filename inside the JSON; only used when unambiguous |
 | 3 | EXIF already inside a JPEG | Camera's own date |
 | 4 | Date in the filename | `IMG_20260213_165553`, `PXL_…`, `IMG20221211222953`, `IMG_260106_193115`, `1708145044972.jpg`, `IMG-20230101-WA0001` (no time, so 12:00) |
@@ -75,6 +100,8 @@ Dates parsed from filenames are your camera's local time and are treated that wa
 | `--dry-run` | Show what would happen, change nothing |
 | `--exif` | Write date/GPS into files with ExifTool (found on PATH) |
 | `--exiftool PATH` | Use this ExifTool (implies `--exif`) |
+| `--jobs N` | Run N ExifTool processes in parallel (default: up to 4) |
+| `--quiet` | Dry run: print only the summary, not every file |
 | `--folder-year` | Last-resort year from `Photos from YYYY` folders |
 | `--no-filename-dates` | Don't fall back to dates in filenames |
 | `--delete-json` | Delete used JSON sidecars when done (guarded, see above) |
@@ -99,7 +126,8 @@ JSON can't be recovered this way, so re-extract the zips if you need it.
   Some formats (e.g. old `.3gp`/`.avi`) can't take EXIF/QuickTime dates; those still get file dates.
 * The created date (not just modified) is set on Windows; on macOS only if Xcode's `SetFile` is installed.
 * Photos with no JSON, no EXIF and no date in the filename stay undated.
-* Albums that duplicate a photo are handled per folder; there is no de-duplication.
+* `fix_takeout_dates.py` handles albums that duplicate a photo per folder and doesn't
+  de-duplicate; use `prepare_for_upload.py --dedupe` for that.
 
 ## Development
 
