@@ -6,53 +6,76 @@ Takeout strips the capture date from many files and puts it in a separate
 `.json` file next to each one. Your gallery then sorts everything by the day you
 downloaded it. This script reads those JSON files and puts the real date back.
 
-* Two small scripts, **Python standard library only** (3.9+). Windows, macOS, Linux.
-* Optional [ExifTool](https://exiftool.org) support, to write the date (and GPS) *inside* each file.
-* Dry-run mode, a summary of where every date came from, and a list of files it couldn't date.
+* **One command.** Give it the folder your Takeout is in: any folder name, any language, unpacked or still zipped.
+* **Python standard library only** (3.9+). No packages to install.
+* Shows what it will do and roughly how long it takes, then asks before changing anything.
 
 ## Quick start
 
-```bash
-git clone https://github.com/<you>/takeout-date-fixer
-cd takeout-date-fixer
+1. Install [Python](https://www.python.org/downloads/) 3.9 or newer.
+2. Install ExifTool, which writes the date *inside* each file. Google Photos and phones read that one.
+   Windows: `winget install OliverBetz.ExifTool` · macOS: `brew install exiftool` · Debian/Ubuntu: `sudo apt install libimage-exiftool-perl`
+3. Download this repo (green **Code** button → **Download ZIP**, then unzip it) and open a terminal in its folder.
+4. Run it on the folder where your Takeout is:
 
-# 1. Preview. Changes nothing (it only writes unmatched.txt into the folder).
+```bash
+python takeout.py "D:\wherever\your takeout is"
+```
+
+(On macOS and Linux the command may be `python3`.) Without a path it asks for one.
+Add `--dry-run` to only look.
+
+It works on your Downloads folder, the `Takeout` folder, a single album or one
+`.zip`/`.tgz`/`.tar` (the other parts next to it are included). Then it:
+
+1. **Unpacks the archives** if you haven't, all parts together, into `Takeout-extracted`. The archives
+   stay as they are. It checks the free space first.
+2. **Finds the Google Photos folders by what's in them**, not by their names. Documents, a Drive
+   export and your own photo folders are left alone.
+3. **Shows a preview and a time estimate**, and asks before it starts. While it works it shows the time left.
+4. **Restores the dates**, and writes date and GPS inside the files.
+5. **Moves the used JSON files into `takeout_json_backup.zip`**, so only your photos and videos remain.
+   JSON files stay where they are if ExifTool is missing or part of the export seems to be missing.
+
+No photo or video is deleted unless you add `--dedupe`. You can run it again safely,
+for example after adding a missing part.
+
+**How long does it take?** On a fast SSD, 5,000 normal photos take about a minute or two. Large
+videos and external or network drives take longer, because every file is rewritten.
+
+| Option | What it does |
+|--------|--------------|
+| `--dry-run` | Show the plan and time estimate, change nothing |
+| `--yes` | Don't ask |
+| `--dedupe` | Also delete byte-identical copies, keeping one (Takeout puts album photos in two folders) |
+| `--keep-json` | Leave the JSON files in place |
+| `--extract-to FOLDER` | Unpack onto another drive |
+| `--exiftool PATH` | Use this ExifTool if it isn't found automatically |
+
+## The separate scripts
+
+`takeout.py` uses these two. Run them yourself only if you want more control.
+
+### fix_takeout_dates.py: only restore dates
+
+Unpack **all** archives into the same folder first: a photo and its JSON can be in different parts.
+
+```bash
 python fix_takeout_dates.py "D:\Takeout\Google Photos" --dry-run
-
-# 2. Fix file dates
-python fix_takeout_dates.py "D:\Takeout\Google Photos"
+python fix_takeout_dates.py "D:\Takeout\Google Photos" --exif
 ```
 
-Extract **all** Takeout zips into the same `Takeout` folder first. A photo and its
-JSON can end up in different zips.
+ExifTool is found on PATH, in its usual install folders, or next to the script. If you use the zip
+from exiftool.org on Windows, keep its `exiftool_files` folder next to it and rename
+`exiftool(-k).exe` to `exiftool.exe`.
 
-### Also write the date inside the files (recommended)
-
-File dates fix Explorer/Finder. Phone and web galleries read the date stored
-*inside* the file, which needs ExifTool:
-
-```bash
-python fix_takeout_dates.py "D:\Takeout\Google Photos" --exif --exiftool "D:\Tools\exiftool\exiftool.exe"
-```
-
-ExifTool on Windows needs its `exiftool_files` folder next to `exiftool.exe`
-(use the full zip from exiftool.org, rename `exiftool(-k).exe` to `exiftool.exe`).
-The script checks ExifTool works before starting and reports how many files it
-actually updated.
-
-### Remove the JSON files
-
-```bash
-python fix_takeout_dates.py "D:\Takeout\Google Photos" --exif --exiftool "..." --delete-json
-```
-
-`--delete-json` only deletes sidecars after a successful run, and **refuses to**
+`--delete-json` deletes the used sidecars after a successful run, and **refuses to**
 if you asked for `--exif` and ExifTool is unusable or wrote fewer than 90% of the
 files. Sidecars of individual files ExifTool couldn't write are kept. Deleting is
 permanent and the JSON is the only copy of GPS data, descriptions and favourites,
-so keep your original Takeout zips until you've checked the result.
+so keep your original Takeout archives until you've checked the result.
 
-## Make a clean folder to re-upload to Google Photos
+### prepare_for_upload.py: strip a folder down to photos and videos
 
 `prepare_for_upload.py` (keep it next to `fix_takeout_dates.py`) restores the
 dates and then strips the folder down to photos and videos only:
@@ -72,7 +95,7 @@ dates and then strips the folder down to photos and videos only:
 
 ```bash
 python prepare_for_upload.py "D:\Takeout\Google Photos" --dry-run --dedupe
-python prepare_for_upload.py "D:\Takeout\Google Photos" --dedupe --exif --exiftool "D:\Tools\exiftool\exiftool.exe"
+python prepare_for_upload.py "D:\Takeout\Google Photos" --dedupe --exif
 ```
 
 It asks you to type `yes` before deleting (`--yes` skips that), stops without
@@ -93,7 +116,7 @@ In order of trust:
 | 4 | Date in the filename | `IMG_20260213_165553`, `PXL_…`, `IMG20221211222953`, `IMG_260106_193115`, `1708145044972.jpg`, `IMG-20230101-WA0001` (no time, so 12:00) |
 | 5 | `--folder-year` (opt-in) | `Photos from 2023` → 1 Jan 2023. Last resort, approximate |
 
-Files with no source are listed in `unmatched.txt`.
+Files with no source are listed at the end (`takeout.py`) or in `unmatched.txt` (`fix_takeout_dates.py`).
 
 **Incomplete exports.** The summary counts JSON files whose photo isn't in the folder
 at all. If there are many, part of the export (`-001`, `-002`, ...) is probably
@@ -125,12 +148,12 @@ Versions 1.x and 2.0 stamped photos as UTC (`+00:00`), which can show the wrong 
 time in galleries. With `--exif`, those are recognised (`OffsetTimeOriginal` is UTC
 but `OffsetTimeDigitized` isn't) and rewritten to local time.
 
-## Options
+## Options of fix_takeout_dates.py
 
 | Option | What it does |
 |--------|--------------|
 | `--dry-run` | Show what would happen, change nothing |
-| `--exif` | Write date/GPS into files with ExifTool (found on PATH) |
+| `--exif` | Write date/GPS into files with ExifTool (found automatically) |
 | `--exiftool PATH` | Use this ExifTool (implies `--exif`) |
 | `--jobs N` | Run N ExifTool processes in parallel (default: up to 4) |
 | `--quiet` | Dry run: print only the summary, not every file |
@@ -146,7 +169,7 @@ If a previous run already set the file dates, they still sit in each file's
 modified time. Run:
 
 ```bash
-python fix_takeout_dates.py "D:\Takeout\Google Photos" --exif-from-mtime --exiftool "D:\Tools\exiftool\exiftool.exe" --dry-run
+python fix_takeout_dates.py "D:\Takeout\Google Photos" --exif-from-mtime --exif --dry-run
 ```
 
 then again without `--dry-run`. It skips files that already have an EXIF date and
@@ -160,7 +183,7 @@ JSON can't be recovered this way, so re-extract the zips if you need it.
 * The created date (not just modified) is set on Windows; on macOS only if Xcode's `SetFile` is installed.
 * Photos with no JSON, no EXIF and no date in the filename stay undated.
 * `fix_takeout_dates.py` handles albums that duplicate a photo per folder and doesn't
-  de-duplicate; use `prepare_for_upload.py --dedupe` for that.
+  de-duplicate; use `--dedupe` of the other two scripts for that.
 
 ## Development
 

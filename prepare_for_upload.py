@@ -88,17 +88,22 @@ def remove(path, dry_run, log):
         return False
 
 
-def backup_json(root, paths):
-    """Zip the JSON files next to `root` (never overwrites). Returns the zip path."""
-    base = os.path.join(os.path.dirname(ftd.show(root).rstrip("\\/")), "takeout_json_backup")
+def backup_json(root, paths, where=None, extra=None):
+    """Zip the JSON files next to `root`, or in `where` (never overwrites).
+    extra: {name: text} added to the zip. Returns the zip path."""
+    extra = extra or {}
+    where = where or os.path.dirname(ftd.show(root).rstrip("\\/")) or root
+    base = os.path.join(where, "takeout_json_backup")
     out, n = base + ".zip", 1
     while os.path.exists(out):
         out, n = f"{base}({n}).zip", n + 1
     with zipfile.ZipFile(out, "x", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
         for p in paths:
             z.write(p, p[len(root):].lstrip("\\/").replace("\\", "/"))
+        for name, text in extra.items():
+            z.writestr(name, text)
     with zipfile.ZipFile(out) as z:
-        if z.testzip() or len(z.namelist()) != len(paths):
+        if z.testzip() or len(z.namelist()) != len(paths) + len(extra):
             raise OSError("backup zip failed its check")
     return out
 

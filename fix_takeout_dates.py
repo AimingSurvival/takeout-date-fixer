@@ -18,6 +18,8 @@ What it does
     only if the run succeeded (with --exif: only if ExifTool really wrote them).
     For a fully upload-ready folder use prepare_for_upload.py instead.
 
+Most people want takeout.py instead: one command that finds everything by itself.
+
 Usage
   python fix_takeout_dates.py "C:\\Users\\me\\Takeout\\Google Photos" --dry-run
   python fix_takeout_dates.py "C:\\Users\\me\\Takeout\\Google Photos"
@@ -33,10 +35,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".3gp", ".mts", ".m2ts",
              ".wmv", ".mpg", ".mpeg", ".webm", ".mp", ".mv"}
@@ -56,7 +59,51 @@ def ext_of(name):
 
 
 def show(path):
+    """Path without Windows' long-path prefix."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
     return path[4:] if path.startswith("\\\\?\\") else path
+
+
+def long_path(path):
+    """Absolute path; on Windows with the prefix that allows > 260 characters and
+    folders ending in a space (local drives and \\\\server\\share)."""
+    path = os.path.abspath(path)
+    if os.name != "nt" or path.startswith("\\\\?\\"):
+        return path
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def human_time(sec):
+    if sec < 60:
+        return f"{max(1, round(sec))} sec"
+    if sec < 3600:
+        return f"{round(sec / 60)} min"
+    return f"{int(sec // 3600)} h {int(sec % 3600 // 60)} min"
+
+
+class Progress:
+    """'Writing dates  42%  about 3 min left', from the work really done so far."""
+
+    def __init__(self, label, total):
+        self.label, self.total, self.done = label, max(1, total), 0
+        self.start = self.last = time.monotonic()
+        self.step = 0.5 if sys.stdout.isatty() else 15
+        self.end = "\r" if sys.stdout.isatty() else "\n"
+
+    def update(self, done):
+        self.done = min(done, self.total)
+        now = time.monotonic()
+        if now - self.last < self.step:
+            return
+        self.last = now
+        frac = self.done / self.total
+        left = (f"about {human_time((now - self.start) * (1 - frac) / frac)} left"
+                if frac > 0.01 else "estimating time...")
+        print(f"  {self.label}  {frac:4.0%}  {left:<30}", end=self.end, flush=True)
+
+    def finish(self):
+        print(f"  {self.label}  done in {human_time(time.monotonic() - self.start):<30}", flush=True)
 
 
 def _meta(ts, **extra):
@@ -230,6 +277,8 @@ def date_from_folder_year(folder):
 # ----------------------------------------------------------------- JSON
 def read_meta(path):
     try:
+        if os.path.getsize(path) > 2_000_000:      # sidecars are a few KB
+            return None
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
@@ -246,10 +295,14 @@ def read_meta(path):
             ts = None
     if not ts or ts <= 0:
         return None
-    geo = data.get("geoData") or {}
+    geo = data.get("geoData")
+    if not isinstance(geo, dict):
+        geo = {}
+    title = data.get("title")
     return {"ts": ts, "lat": geo.get("latitude", 0.0) or 0.0,
             "lon": geo.get("longitude", 0.0) or 0.0,
-            "alt": geo.get("altitude", 0.0) or 0.0, "title": data.get("title")}
+            "alt": geo.get("altitude", 0.0) or 0.0,
+            "title": title if isinstance(title, str) else None}
 
 
 def split_dup(name):
@@ -337,7 +390,8 @@ class FolderIndex:
         stem, ext = os.path.splitext(media_name)
         if ext.lower() in VIDEO_EXT:
             for img in LIVE_IMAGE_EXT:
-                for base in (stem + img, media_name + img):   # IMG.mp4->IMG.jpg, X.MV->X.MV.jpg
+                # IMG.mp4 -> IMG.jpg, X.MV -> X.MV.jpg, X.mp4 (renamed clip) -> X.MV.jpg
+                for base in (stem + img, media_name + img, stem + ".mv" + img, stem + ".mp" + img):
                     j = self._lookup(base)
                     if j:
                         return j
@@ -371,6 +425,21 @@ def load_all_meta(tree, workers=16):
     paths = [os.path.join(folder, j) for folder, _m, jsons, _o in tree for j in jsons]
     with ThreadPoolExecutor(max_workers=workers) as ex:
         return dict(zip(paths, ex.map(read_meta, paths)))
+
+
+def photo_folders(tree, meta_cache):
+    """The part of `tree` that is a Google Photos export, whatever the folders are
+    called: folders holding photo sidecars (recognised by their content), plus
+    folders where at least half of the media is named in one of those sidecars."""
+    titles = {m["title"].lower() for m in meta_cache.values() if m and m["title"]}
+    out = []
+    for entry in tree:
+        folder, media, jsons, _other = entry
+        sidecar = any((meta_cache.get(os.path.join(folder, j)) or EMPTY)["title"] for j in jsons)
+        known = sum(f.lower() in titles for f in media)
+        if sidecar or (known and known * 2 >= len(media)):
+            out.append(entry)
+    return out
 
 
 def build_global_index(meta_cache):
@@ -498,6 +567,33 @@ def exiftool_works():
     return True
 
 
+def find_exiftool():
+    """ExifTool on PATH, next to this script, or in the usual install folders."""
+    found = shutil.which("exiftool")
+    if found:
+        return found
+    here = os.path.dirname(os.path.abspath(__file__))
+    dirs = [here]
+    try:
+        dirs += [e.path for e in os.scandir(here) if e.is_dir() and "exiftool" in e.name.lower()]
+    except OSError:
+        pass
+    if os.name == "nt":
+        for var, sub in (("LOCALAPPDATA", "Programs"), ("ProgramFiles", ""), ("ProgramFiles(x86)", "")):
+            if os.environ.get(var):
+                dirs.append(os.path.join(os.environ[var], sub, "ExifTool"))
+        names = ("exiftool.exe",)
+    else:
+        dirs += ["/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin"]
+        names = ("exiftool",)
+    for d in dirs:
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
 def setup_exiftool(path_override, wanted):
     """Returns True if exiftool can be used."""
     global EXIFTOOL
@@ -506,6 +602,8 @@ def setup_exiftool(path_override, wanted):
         wanted = True
     if not wanted:
         return False
+    if not path_override:
+        EXIFTOOL = find_exiftool() or EXIFTOOL
     if not shutil.which(EXIFTOOL):
         print("! exiftool not found - skipping EXIF writing (file dates will still be fixed).")
         return False
@@ -535,7 +633,15 @@ def _exiftool_chunk(chunk):
     return updated, errors
 
 
-def run_exiftool(jobs, workers=None, chunk_size=100):
+def job_cost(path):
+    """Work units for the progress display: bytes + a fixed cost per file."""
+    try:
+        return os.path.getsize(path) + 3_000_000
+    except OSError:
+        return 3_000_000
+
+
+def run_exiftool(jobs, workers=None, chunk_size=50):
     """jobs: list of (path, meta). Several exiftool processes in parallel.
     Returns (number of files updated, set of paths ExifTool reported errors for)."""
     if not jobs:
@@ -544,17 +650,20 @@ def run_exiftool(jobs, workers=None, chunk_size=100):
     # big videos last so small files finish fast and progress is meaningful
     jobs = sorted(jobs, key=lambda j: ext_of(j[0]) in VIDEO_EXT)
     chunks = [jobs[i:i + chunk_size] for i in range(0, len(jobs), chunk_size)]
+    costs = [sum(job_cost(p) for p, _m in c) for c in chunks]
+    progress = Progress("Writing dates into files", sum(costs))
     done = updated = 0
     errors = []
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_exiftool_chunk, c): len(c) for c in chunks}
+        futs = {ex.submit(_exiftool_chunk, c): cost for c, cost in zip(chunks, costs)}
         for fut in as_completed(futs):
             u, e = fut.result()
             done += futs[fut]
             updated += u
             errors += e
-            print(f"  exiftool: {done}/{len(jobs)} processed", end="\r", flush=True)
-    print(f"\nExifTool updated {updated} of {len(jobs)} files ({len(errors)} errors).")
+            progress.update(done)
+    progress.finish()
+    print(f"ExifTool updated {updated} of {len(jobs)} files ({len(errors)} errors).")
     if errors:
         print("Files ExifTool could not write (their file dates were still fixed):")
         for e in errors[:15]:
@@ -570,11 +679,9 @@ def run_exiftool(jobs, workers=None, chunk_size=100):
 
 # --------------------------------------------------------------------- modes
 def long_path_root(root):
-    root = os.path.abspath(root)
+    root = long_path(root)
     if not os.path.isdir(root):
-        sys.exit(f"Not a folder: {root}")
-    if os.name == "nt" and not root.startswith("\\\\?\\"):
-        root = "\\\\?\\" + root     # long paths + folders like "Family " (trailing space)
+        sys.exit(f"Not a folder: {show(root)}")
     return root
 
 
@@ -615,14 +722,16 @@ def exif_from_mtime(root, dry_run, workers):
 
 def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=False,
         delete_json=False, workers=None, verbose=True, write_unmatched=True,
-        exif_wanted=None, skip_unchanged=False):
+        exif_wanted=None, skip_unchanged=False, tree=None):
     """Restore dates under `root` (already passed through long_path_root).
     exif_wanted: EXIF was requested (even if ExifTool turned out unusable).
+    tree: only work on these scan() entries instead of everything under `root`.
     Returns a summary dict; 'exif_ok' is False if EXIF was wanted but not written."""
     if exif_wanted is None:
         exif_wanted = use_exif
-    print("Scanning folders...")
-    tree = scan(root)
+    if tree is None:
+        print("Scanning folders...")
+        tree = scan(root)
     print("Reading JSON files...")
     meta_cache = load_all_meta(tree)
     gindex = build_global_index(meta_cache)
@@ -630,7 +739,8 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
 
     counts, unmatched, exif_jobs, used_json = {}, [], [], {}
     skipped_unchanged = 0
-    total = fixed = json_total = json_orphans = 0
+    total = fixed = json_total = exif_files = exif_cost = 0
+    orphans, json_dated = set(), set()
 
     for folder, media, jsons, _other in tree:
         idx = FolderIndex.for_folder(folder, jsons, meta_cache)
@@ -662,8 +772,13 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
                 continue
             fixed += 1
             counts[source] = counts.get(source, 0) + 1
+            if "json" in source:
+                json_dated.add(path)
             if source == "json":
                 used_json.setdefault(os.path.join(folder, jname), []).append(show(path))
+            if source != "exif-in-file" or meta.get("utc_stamped"):
+                exif_files += 1                         # for the time estimate
+                exif_cost += job_cost(path) if dry_run else 0
             if dry_run:
                 if verbose:
                     when = datetime.fromtimestamp(meta["ts"]).strftime("%Y-%m-%d %H:%M:%S")
@@ -695,8 +810,9 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
         for j in meta_json:                  # sidecar of a photo that isn't here at all?
             m = meta_cache.get(os.path.join(folder, j))
             if j not in claimed and m and (m["title"] or "").lower() not in media_names:
-                json_orphans += 1
+                orphans.add(os.path.join(folder, j))
 
+    json_orphans = len(orphans)
     exif_ok = not (exif_wanted and not use_exif)   # requested but ExifTool unusable
     failed = set()
     if skipped_unchanged:
@@ -712,6 +828,7 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
             except OSError:
                 pass
 
+    failed_json = {j for j, paths in used_json.items() if failed.intersection(paths)}
     if delete_json and not dry_run:
         if not exif_ok:
             print("\n! JSON files NOT deleted: ExifTool did not write the dates into your "
@@ -719,10 +836,9 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
                   "run again.")
         else:
             removed = 0
-            keep = {j for j, paths in used_json.items() if failed.intersection(paths)}
-            if keep:
-                print(f"\nKept {len(keep)} JSON sidecars whose files ExifTool could not write.")
-            for j in used_json.keys() - keep:
+            if failed_json:
+                print(f"\nKept {len(failed_json)} JSON sidecars whose files ExifTool could not write.")
+            for j in used_json.keys() - failed_json:
                 try:
                     os.remove(j)
                     removed += 1
@@ -751,7 +867,9 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
               "  If it was split into several archives (-001, -002, ...), extract ALL of "
               "them into the same Takeout folder and run again before deleting anything.")
     return {"total": total, "fixed": fixed, "unmatched": unmatched, "counts": counts,
-            "exif_ok": exif_ok, "json_orphans": json_orphans}
+            "exif_ok": exif_ok, "json_orphans": json_orphans, "orphans": orphans,
+            "failed": failed, "failed_json": failed_json, "exif_files": exif_files,
+            "exif_cost": exif_cost, "json_dated": json_dated, "meta": meta_cache}
 
 
 def add_common_args(ap):
