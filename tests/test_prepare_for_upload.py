@@ -71,6 +71,18 @@ class Timezones(unittest.TestCase):
             utc_here = f.local_offset(want) == "+00:00"
             self.assertEqual(bool(f.read_exif_date(p).get("utc_stamped")), not utc_here)
 
+    def test_camera_really_on_utc_not_flagged(self):
+        import struct
+        date = b"2025:01:05 10:00:00\x00"
+        tiff = b"II*\x00" + struct.pack("<IH", 8, 1)
+        tiff += struct.pack("<HHII", 0x8769, 4, 1, 26) + b"\x00" * 4
+        tiff += struct.pack("<H", 3) + struct.pack("<HHII", 0x9003, 2, 20, 68)
+        tiff += struct.pack("<HHII", 0x9011, 2, 7, 88) + struct.pack("<HHII", 0x9012, 2, 7, 88)
+        tiff += b"\x00" * 4 + date + b"+00:00\x00"
+        ts, old_stamp = f._exif_from_tiff(tiff)
+        self.assertEqual(ts, 1736071200)
+        self.assertFalse(old_stamp)
+
     def test_local_offset_not_flagged(self):
         from datetime import datetime
         with tempfile.TemporaryDirectory() as d:
@@ -123,10 +135,19 @@ class NameBeatsJson(unittest.TestCase):
         meta = {"ts": self.ts(2024, 6, 2, 18, 13), "lat": 0, "lon": 0}
         self.assertIsNone(f.name_beats_json("VID-20240624-WA0002.3gp", meta))
 
-    def test_full_timestamp_name_wins(self):
-        meta = {"ts": self.ts(2025, 9, 6, 9, 47), "lat": 0, "lon": 0}
-        self.assertEqual(f.name_beats_json("IMG_20250906_105541.mp4", meta)["ts"],
-                         self.ts(2025, 9, 6, 10, 55, 41))
+    def test_long_video_end_time_loses(self):
+        meta = {"ts": self.ts(2026, 3, 22, 11, 37, 31), "lat": 0, "lon": 0}
+        self.assertEqual(f.name_beats_json("video_20260322_104430.mp4", meta)["ts"],
+                         self.ts(2026, 3, 22, 10, 44, 30))
+
+    def test_copy_saved_later_keeps_json(self):
+        meta = {"ts": self.ts(2025, 12, 25, 17, 20, 44), "lat": 0, "lon": 0}
+        self.assertIsNone(f.name_beats_json("IMG_20251226_005513.jpg", meta))
+
+    def test_other_timezone_keeps_json(self):
+        for h, mi in ((4, 30), (-2, -30), (5, 30)):      # 5:30 = PXL_ name in UTC, in India
+            meta = {"ts": self.ts(2025, 12, 14, 19, 52, 33) + h * 3600 + mi * 60}
+            self.assertIsNone(f.name_beats_json("PXL_20251214_195233123.jpg", meta))
 
     def test_agreeing_json_kept(self):
         meta = {"ts": self.ts(2025, 11, 25, 17, 47, 43), "lat": 0, "lon": 0}
@@ -181,6 +202,25 @@ class PrepareForUpload(unittest.TestCase):
             self.assertEqual(int(os.path.getmtime(
                 os.path.join(root, "Photos from 2020", "one.jpg"))), 1500000000)
             self.assertTrue(os.path.exists(os.path.join(d, "upload_prep_report.txt")))
+
+    def test_json_backed_up_before_delete(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make_tree(d)
+            for want in ("takeout_json_backup.zip", "takeout_json_backup(1).zip"):
+                r = self.run_script(root)
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                with zipfile.ZipFile(os.path.join(d, want)) as z:
+                    self.assertIn("Photos from 2020/one.jpg.supplemental-metadata.json", z.namelist())
+                sidecar(os.path.join(root, "Photos from 2020",
+                                     "one.jpg.supplemental-metadata.json"), "one.jpg", 1500000000)
+
+    def test_missing_export_part_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.make_tree(d)
+            self.assertNotIn("INCOMPLETE", self.run_script(root, "--dry-run").stdout)
+            sidecar(os.path.join(root, "Album", "gone.jpg.json"), "gone.jpg", 1500000000)
+            self.assertIn("INCOMPLETE", self.run_script(root, "--dry-run").stdout)
 
     def test_dedupe_and_drop_edited(self):
         with tempfile.TemporaryDirectory() as d:

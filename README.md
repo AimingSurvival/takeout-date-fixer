@@ -6,7 +6,7 @@ Takeout strips the capture date from many files and puts it in a separate
 `.json` file next to each one. Your gallery then sorts everything by the day you
 downloaded it. This script reads those JSON files and puts the real date back.
 
-* Single file, **Python standard library only** (3.9+). Windows, macOS, Linux.
+* Two small scripts, **Python standard library only** (3.9+). Windows, macOS, Linux.
 * Optional [ExifTool](https://exiftool.org) support, to write the date (and GPS) *inside* each file.
 * Dry-run mode, a summary of where every date came from, and a list of files it couldn't date.
 
@@ -47,7 +47,8 @@ python fix_takeout_dates.py "D:\Takeout\Google Photos" --exif --exiftool "..." -
 ```
 
 `--delete-json` only deletes sidecars after a successful run, and **refuses to**
-if you asked for `--exif` and ExifTool didn't write the files. Deleting is
+if you asked for `--exif` and ExifTool is unusable or wrote fewer than 90% of the
+files. Sidecars of individual files ExifTool couldn't write are kept. Deleting is
 permanent and the JSON is the only copy of GPS data, descriptions and favourites,
 so keep your original Takeout zips until you've checked the result.
 
@@ -57,8 +58,11 @@ so keep your original Takeout zips until you've checked the result.
 dates and then strips the folder down to photos and videos only:
 
 1. Restores dates (same options as above, including `--exif`).
-2. Deletes every `.json`, `metadata.json`, leftover `*_exiftool_tmp` files,
+2. Saves all JSON files to `takeout_json_backup.zip` next to the folder
+   (`--no-json-backup` to skip), then deletes every `.json`, `metadata.json`, leftover `*_exiftool_tmp` files,
    `unmatched.txt`, `Thumbs.db`, `desktop.ini`, `.DS_Store` and any other non-media file.
+   **Only point it at the `Google Photos` folder**: documents or game saves from a
+   Drive export count as non-media files and would be deleted.
 3. Renames Pixel motion clips (`.MV` / `.MP`, really MP4) to `.mp4` so Google Photos
    accepts them (`--keep-ext` to skip).
 4. Removes empty folders.
@@ -72,7 +76,8 @@ python prepare_for_upload.py "D:\Takeout\Google Photos" --dedupe --exif --exifto
 ```
 
 It asks you to type `yes` before deleting (`--yes` skips that), stops without
-deleting anything if `--exif` was requested and ExifTool failed, and writes
+deleting anything if `--exif` was requested and ExifTool is unusable or wrote fewer
+than 90% of the files, and writes
 `upload_prep_report.txt` next to the folder (not inside it) listing what was
 deleted and which files still have no date. Deleting is permanent.
 
@@ -90,27 +95,35 @@ In order of trust:
 
 Files with no source are listed in `unmatched.txt`.
 
-**Filename beats a wrong JSON date.** Google's JSON is sometimes the *upload*
-time, not the capture time (typical for WhatsApp files and old backups, where
-hundreds of files share one backup day), and some videos are off by hours. So
-when the filename has a date, it wins over the JSON if:
+**Incomplete exports.** The summary counts JSON files whose photo isn't in the folder
+at all. If there are many, part of the export (`-001`, `-002`, ...) is probably
+missing, and the script warns you.
 
-* the name has a date **and** time (`IMG_20250906_105541`) and the JSON differs by more than 5 minutes, or
+**Filename beats a JSON date that is too late.** Google's JSON is sometimes the
+*upload* time (typical for WhatsApp files and old backups, where hundreds of files
+share one backup day) or the *end* of a long video. So the filename wins if:
+
+* the name has a date **and** time (`video_20260322_104430`) and the JSON is more than 5 minutes **later**, or
 * the name has only a date (`IMG-20220806-WA0000`) and the JSON is more than 36 hours **later**.
-  An earlier JSON date is kept, because that's the original.
+
+The JSON wins if it is **earlier** (the name is then when an edited copy or collage
+was saved), or if the two differ by exact quarter hours: that's the same moment
+named in another timezone (travel, or Pixel `PXL_` names, which are in UTC).
 
 GPS from the JSON is still used. These files are counted as `filename-over-json`.
 
 **Time zones.** Google's JSON times are UTC. Photos get the date written as
 *local* wall-clock time plus your computer's UTC offset (e.g. `19:44:43` with
-`OffsetTimeOriginal=+05:30`), so galleries show the time you took the photo.
+`OffsetTimeOriginal=+05:30`). A photo taken in another timezone keeps the right
+moment, but shows the clock time of your computer's timezone.
 Videos get UTC, as the QuickTime format requires. Dates in filenames are treated
-as local time. When reading a date already inside a JPEG, its `OffsetTime*` tag
+as local time, so a `PXL_` file with no JSON and no EXIF can be off by your UTC
+offset. When reading a date already inside a JPEG, its `OffsetTime*` tag
 is honoured.
 
-Photos that version 1.x stamped as UTC (`+00:00`) on a computer that isn't on UTC
-showed the wrong clock time in galleries. With `--exif`, version 2.1 rewrites
-them to local time automatically.
+Versions 1.x and 2.0 stamped photos as UTC (`+00:00`), which can show the wrong clock
+time in galleries. With `--exif`, those are recognised (`OffsetTimeOriginal` is UTC
+but `OffsetTimeDigitized` isn't) and rewritten to local time.
 
 ## Options
 
@@ -143,7 +156,7 @@ JSON can't be recovered this way, so re-extract the zips if you need it.
 ## Limitations
 
 * Only JPEG EXIF is *read* (to find existing dates); ExifTool *writes* whatever it supports.
-  Some formats (e.g. old `.3gp`/`.avi`) can't take EXIF/QuickTime dates; those still get file dates.
+  Some formats (e.g. `.avi`, `.mkv`, `.wmv`) can't be written; those still get file dates.
 * The created date (not just modified) is set on Windows; on macOS only if Xcode's `SetFile` is installed.
 * Photos with no JSON, no EXIF and no date in the filename stay undated.
 * `fix_takeout_dates.py` handles albums that duplicate a photo per folder and doesn't
@@ -155,7 +168,7 @@ JSON can't be recovered this way, so re-extract the zips if you need it.
 python -m unittest discover -s tests -v
 ```
 
-CI runs the tests on Ubuntu, Windows and macOS.
+There is no CI yet; the tests have been run on Windows only.
 
 ## License
 
