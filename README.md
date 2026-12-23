@@ -16,6 +16,7 @@ downloaded it. This script reads those JSON files and puts the real date back.
 2. Install ExifTool, which writes the date *inside* each file. Google Photos and phones read that one.
    Windows: `winget install OliverBetz.ExifTool` · macOS: `brew install exiftool` · Debian/Ubuntu: `sudo apt install libimage-exiftool-perl`
 3. Download this repo (green **Code** button → **Download ZIP**, then unzip it) and open a terminal in its folder.
+   On Windows 11: open the folder, right-click an empty spot, **Open in Terminal**.
 4. Run it on the folder where your Takeout is:
 
 ```bash
@@ -24,6 +25,20 @@ python takeout.py "D:\wherever\your takeout is"
 
 (On macOS and Linux the command may be `python3`.) Without a path it asks for one.
 Add `--dry-run` to only look.
+
+### Step by step in pictures
+
+The output is from a real run on a small made-up Takeout (two zips in `T:\My Downloads`).
+
+![Step 1: run "winget install OliverBetz.ExifTool", then check "python --version" and "exiftool -ver"](docs/1-install.png)
+
+![Step 2: run "python takeout.py" with your folder, answer y to unpack, read the preview, answer y to start](docs/2-run.png)
+
+![Step 3: wait for "Done: 8 of 8 photos/videos have their date back"; the last line shows where the photos are](docs/3-done.png)
+
+![Step 4: before, every file had the export date; after, each has its real date, also inside the file](docs/4-before-after.png)
+
+### What it does
 
 It works on your Downloads folder, the `Takeout` folder, a single album or one
 `.zip`/`.tgz`/`.tar` (the other parts next to it are included). Then it:
