@@ -39,7 +39,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".3gp", ".mts", ".m2ts",
              ".wmv", ".mpg", ".mpeg", ".webm", ".mp", ".mv"}
@@ -88,7 +88,7 @@ class Progress:
     def __init__(self, label, total):
         self.label, self.total, self.done = label, max(1, total), 0
         self.start = self.last = time.monotonic()
-        self.step = 0.5 if sys.stdout.isatty() else 15
+        self.step = 0.5 if sys.stdout.isatty() or os.environ.get("TAKEOUT_GUI") else 15
         self.end = "\r" if sys.stdout.isatty() else "\n"
 
     def update(self, done):

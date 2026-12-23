@@ -43,6 +43,11 @@ def listing(base):
                   for p, _d, files in os.walk(base) for n in files)
 
 
+def data(p):
+    with open(p, "rb") as fh:
+        return fh.read()
+
+
 def mtime(p):
     return int(os.path.getmtime(p))
 
@@ -126,6 +131,46 @@ class LeavesOthersAlone(unittest.TestCase):
             self.assertEqual((mtime(p), listing(d)), before)
 
 
+class KeepOriginal(unittest.TestCase):
+    def test_duplicate_is_fixed_and_original_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, copy = os.path.join(d, "My pics"), os.path.join(d, "My pics - fixed dates")
+            p = write(src, "Family /a.png") if os.name != "nt" else write(src, "Family/a.png")
+            write(src, os.path.basename(os.path.dirname(p)) + "/a.png.json", sidecar("a.png"))
+            write(src, "Drive/notes.txt", b"x")
+            before = mtime(p), listing(src), data(p)
+            os.makedirs(copy + " (incomplete)/old")                     # from a stopped run
+            r = run(src, "--yes", "--keep-original")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((mtime(p), listing(src), data(p)), before)
+            fixed = [n for n in listing(copy) if n.endswith("a.png")]
+            self.assertEqual([mtime(os.path.join(copy, n)) for n in fixed], [TS])
+            self.assertFalse(any("notes" in n for n in listing(copy)))
+            self.assertEqual(sorted(os.listdir(d)), ["My pics", "My pics - fixed dates"])
+            run(src, "--yes", "--keep-original")                        # never overwrites
+            self.assertTrue(os.path.isdir(copy + " (2)"))
+
+    def test_preview_copies_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "x/a.png")
+            write(d, "x/a.png.json", sidecar("a.png"))
+            r = run(os.path.join(d, "x"), "--dry-run", "--keep-original")
+            self.assertIn("originals are not touched", r.stdout)
+            self.assertEqual(os.listdir(d), ["x"])
+
+    def test_leftovers_of_a_stopped_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "x/a.png")
+            write(d, "x/a.png_exiftool_tmp", b"half")
+            write(d, "x/b.png_exiftool_tmp")                            # stopped during the swap
+            for n in "ab":
+                write(d, f"x/{n}.png.json", sidecar(f"{n}.png"))
+            r = run(d, "--yes", "--keep-json")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual([mtime(os.path.join(d, "x", n + ".png")) for n in "ab"], [TS, TS])
+            self.assertFalse([n for n in listing(d) if n.endswith("_tmp")])
+
+
 class Archives(unittest.TestCase):
     FILES = {"Takeout/Google Fotos/Fotos von 2017/a.png": PNG,
              "Takeout/Google Fotos/Family /b.png": PNG}
@@ -198,6 +243,9 @@ class WithExifTool(unittest.TestCase):
             self.assertEqual(listing(d), ["P/VID-20170714-WA0001.png", "takeout_json_backup.zip"])
             with zipfile.ZipFile(os.path.join(d, "takeout_json_backup.zip")) as z:
                 self.assertIn("P/VID-20170714-WA0001.png.json", z.namelist())
+            r = run(d, "--yes")                      # our own backup zip is not a Takeout
+            self.assertIn("Nothing left to fix", r.stderr)
+            self.assertEqual(listing(d), ["P/VID-20170714-WA0001.png", "takeout_json_backup.zip"])
             write(d, "P/new.png")
             write(d, "P/new.png.json", sidecar("new.png", TS + 9))
             r = run(d, "--yes")

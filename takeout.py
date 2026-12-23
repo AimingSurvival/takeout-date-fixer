@@ -11,6 +11,11 @@ Give it any folder (or a single .zip / .tgz / .tar), named anything. It
   4. restores the dates (and GPS inside the files, if ExifTool is installed),
   5. saves the used JSON files to a zip and removes them from the folders.
 
+With --keep-original it leaves your folder exactly as it is and puts a corrected
+duplicate next to it (needs the space for a second copy).
+
+Prefer a window with buttons? Run takeout_gui.py instead.
+
 It never deletes a photo or video unless you add --dedupe, never touches other
 files (documents, a Drive export, ...) and never changes your archives.
 
@@ -50,9 +55,14 @@ def ask(question):
 
 
 # --------------------------------------------------------------- archives
+def is_our_backup(path):
+    name = os.path.basename(path).lower()
+    return name.startswith("takeout_json_backup") and name.endswith(".zip")
+
+
 def is_takeout_archive(path):
     """Judged by content: Google puts everything under 'Takeout/'."""
-    if not path.lower().endswith(ARCHIVE_EXT):
+    if not path.lower().endswith(ARCHIVE_EXT) or is_our_backup(path):
         return False
     try:
         if path.lower().endswith(".zip"):
@@ -183,6 +193,61 @@ def unpack(archives, where, args):
     return out
 
 
+# -------------------------------------------------------------- duplicate
+def free_name(path):
+    out, n = path, 2
+    while os.path.exists(out):
+        out, n = f"{path} ({n})", n + 1
+    return out
+
+
+def duplicate_plan(root):
+    """(temporary name while working, final name) for the corrected duplicate."""
+    plain = root.rstrip("\\/")
+    if os.path.dirname(plain) in ("", plain) or os.path.basename(plain) in ("", "?") or plain.endswith(":"):
+        sys.exit("! Choose the Takeout folder itself, not a whole drive, to make a duplicate.")
+    base = plain.rstrip(" .") + " - fixed dates"
+    return base + " (incomplete)", free_name(base)
+
+
+def copy_photos(photos, root, dest):
+    """Copy the photo folders (photos, videos, JSON) from root to dest."""
+    if os.path.isdir(dest):                 # left by a run that was stopped
+        shutil.rmtree(dest)
+    files = [os.path.join(d, f) for d, media, jsons, _o in photos for f in media + jsons]
+    progress = ftd.Progress("Copying", sum(map(prep.size_of, files)))
+    copied = 0
+    for p in files:
+        to = os.path.join(dest, *rel(p, root).split("/"))
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        with open(p, "rb") as src, open(to, "wb") as out:
+            while True:
+                block = src.read(1 << 22)
+                if not block:
+                    break
+                out.write(block)
+                copied += len(block)
+                progress.update(copied)
+        shutil.copystat(p, to)
+        os.chmod(to, 0o666)                 # a read-only photo could not be corrected
+    progress.finish()
+
+
+def recover_interrupted(photos):
+    """ExifTool writes name_exiftool_tmp, then swaps it in. If it was stopped half
+    way the leftover would block the next run."""
+    for folder, media, _jsons, other in photos:
+        for f in other:
+            if f.endswith("_exiftool_tmp"):
+                name = f[:-len("_exiftool_tmp")]
+                tmp, real = os.path.join(folder, f), os.path.join(folder, name)
+                if os.path.exists(real):
+                    os.remove(tmp)
+                elif ftd.ext_of(name) in ftd.MEDIA_EXT:
+                    os.rename(tmp, real)    # stopped in the middle of the swap
+                    media.append(name)
+
+
 # ----------------------------------------------------------------- photos
 def time_range(files, size):
     """Rough range: fast SSD .. slow external disk."""
@@ -228,7 +293,7 @@ def skip_finished(photos):
             except OSError:
                 names = []
             for n in names:
-                if n.startswith("takeout_json_backup") and n.endswith(".zip"):
+                if is_our_backup(n):
                     try:
                         with zipfile.ZipFile(os.path.join(folder, n)) as z:
                             listed = z.read(FIXED_LIST).decode("utf-8").split("\n")
@@ -275,6 +340,8 @@ def main():
     ap.add_argument("path", nargs="*", help="folder or archive with your Takeout (any name)")
     ap.add_argument("--dry-run", action="store_true", help="only show what would happen and how long")
     ap.add_argument("--yes", "-y", action="store_true", help="don't ask, just do it")
+    ap.add_argument("--keep-original", action="store_true",
+                    help="change nothing in your folder; make a corrected duplicate next to it")
     ap.add_argument("--keep-json", action="store_true", help="leave the JSON files where they are")
     ap.add_argument("--dedupe", action="store_true", help="also delete byte-identical copies (keeps one)")
     ap.add_argument("--extract-to", metavar="FOLDER", help="unpack archives here instead of next to them")
@@ -288,6 +355,8 @@ def main():
     path = ftd.long_path(path)
     if not os.path.exists(path):
         sys.exit(f"! There is nothing at: {ftd.show(path)}\n  Check the path, and put it in quotes.")
+
+    unpacked_now = False
 
     # 1. where are the photos? ---------------------------------------------
     if os.path.isfile(path):
@@ -312,6 +381,7 @@ def main():
         root = unpack(archives, where, args)
         if root is None:
             return
+        unpacked_now = True
         photos, tree = find_photos(root)
     elif photos and archives:
         print("Using the photos that are already unpacked. These archives are NOT read:")
@@ -320,6 +390,8 @@ def main():
         print("  If one of them isn't unpacked yet, unpack it here too and run this again.")
     if not photos:
         media = sum(len(e[1]) for e in tree)
+        if media and any(is_our_backup(f) for e in tree for f in e[3]):
+            sys.exit("\nNothing left to fix. An earlier run already corrected these photos.")
         sys.exit(f"\n! No Google Photos JSON files found ({media} photos/videos seen).\n"
                  "  Either this isn't a Google Photos Takeout, or its JSON files were already removed.")
 
@@ -328,6 +400,7 @@ def main():
         print(f"   {ftd.show(e[0])}")
     if len(photos) > 8:
         print(f"   ... and {len(photos) - 8} more")
+    everything = photos
     chosen = {e[0] for e in photos}
     skipped = sum(len(e[1]) for e in tree if e[0] not in chosen)
     if skipped:
@@ -344,6 +417,8 @@ def main():
     if not plan["total"]:
         sys.exit("\nNothing left to fix." if already else
                  "\n! Only JSON files here, no photos. The photos are in another part of the export.")
+    # Freshly unpacked: the archives are the untouched originals already.
+    duplicate = duplicate_plan(root) if args.keep_original and not unpacked_now else None
     dups = prep.find_exact_duplicates(photos, set()) if args.dedupe else []
     # With parts missing, a later part may still need these JSON files: keep them all.
     incomplete = plan["json_orphans"] > 0.05 * len(plan["meta"])
@@ -351,6 +426,20 @@ def main():
     json_now = finished_json(photos, plan) if remove_json else []
 
     print("\n=== What will happen ===")
+    copy_size = 0
+    if duplicate:
+        copy_size = sum(prep.size_of(os.path.join(d, f)) for d, m, j, _o in everything for f in m + j)
+        free = shutil.disk_usage(os.path.dirname(duplicate[1])).free
+        print(f"  Copy your photos first; the originals are not touched\n"
+              f"  Duplicate: {ftd.show(duplicate[1])}\n"
+              f"  Space: needs {prep.human(copy_size)}, {prep.human(free)} is free")
+        if copy_size * 1.02 > free:
+            sys.exit("! Not enough free space for a duplicate. Free some up, or run it without "
+                     "keeping the originals.")
+    elif unpacked_now:
+        print("  Your archives stay as they are; the unpacked photos are corrected")
+    else:
+        print("  Correct the photos where they are (no duplicate is made)")
     print(f"  Restore the date of {plan['fixed']} of {plan['total']} photos/videos")
     if use_exif:
         print(f"  Write date/GPS inside {plan['exif_files']} files "
@@ -370,7 +459,7 @@ def main():
         print(f"  Delete {len(dups)} exact duplicates "
               f"({prep.human(sum(map(prep.size_of, dups)))}), keeping one of each")
     cost = plan["exif_cost"] - 3_000_000 * plan["exif_files"] if use_exif else 0
-    print(f"  Time: {time_range(plan['exif_files'] if use_exif else 0, max(0, cost))}")
+    print(f"  Time: {time_range(plan['exif_files'] if use_exif else 0, max(0, cost) + copy_size)}")
     if args.dry_run:
         print("\n(dry run - nothing was changed)")
         return
@@ -379,6 +468,20 @@ def main():
 
     # 3. do it ----------------------------------------------------------------
     print("\n=== Working ===")
+    if duplicate:
+        work, final = duplicate
+        try:
+            copy_photos(everything, root, work)
+        except OSError as e:
+            sys.exit(f"\n! Copying failed: {e}\n  Your originals are unchanged.")
+
+        def moved(folder):
+            r = rel(folder, root)
+            return os.path.join(work, *r.split("/")) if r else work
+        photos = [(moved(d), m, j, []) for d, m, j, _o in photos]
+        chosen, root = {e[0] for e in photos}, work
+    else:
+        recover_interrupted(photos)
     res = ftd.run(root, use_exif=use_exif, verbose=False, write_unmatched=False, tree=photos)
     if not res["exif_ok"]:
         sys.exit("\n! ExifTool could not write most of the files, so the JSON files were kept and\n"
@@ -403,6 +506,14 @@ def main():
             for p in done:
                 prep.remove(p, False, [])
 
+    if duplicate:
+        try:
+            os.rename(work, final)
+            root = final
+        except OSError:                     # e.g. open in Explorer: the work is done anyway
+            pass
+        res["unmatched"] = [p.replace(ftd.show(work), ftd.show(root)) for p in res["unmatched"]]
+        print("Your original photos are unchanged.")
     print(f"\n=== Done: {res['fixed']} of {res['total']} photos/videos have their date back ===")
     if res["unmatched"]:
         print(f"{len(res['unmatched'])} have no date anywhere:")

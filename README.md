@@ -26,7 +26,25 @@ python takeout.py "D:\wherever\your takeout is"
 (On macOS and Linux the command may be `python3`.) Without a path it asks for one.
 Add `--dry-run` to only look.
 
-### Step by step in pictures
+### Prefer a window with buttons?
+
+```bash
+python takeout_gui.py
+```
+
+![The window: choose your Takeout, choose what happens to the originals, press Check, then Start](docs/window.png)
+
+1. Choose the folder (or one zip) your Takeout is in.
+2. Choose what happens to the originals:
+   * **Keep the originals and make a duplicate with correct dates.** Needs double the space. Your folder stays as it is;
+     the corrected copy goes into `<your folder> - fixed dates` next to it.
+   * **Delete the wrong-date ones and keep only the correct-date photos.** Needs no extra space. The dates are corrected
+     in the photos you have.
+3. **Check** shows what will happen and how long it takes. **Start** does it.
+
+Zip files you downloaded are never deleted. On Debian/Ubuntu the window needs `sudo apt install python3-tk`.
+
+### Step by step in pictures (command)
 
 The output is from a real run on a small made-up Takeout (two zips in `T:\My Downloads`).
 
@@ -62,6 +80,7 @@ videos and external or network drives take longer, because every file is rewritt
 |--------|--------------|
 | `--dry-run` | Show the plan and time estimate, change nothing |
 | `--yes` | Don't ask |
+| `--keep-original` | Change nothing in your folder, make a corrected duplicate next to it (needs double the space) |
 | `--dedupe` | Also delete byte-identical copies, keeping one (Takeout puts album photos in two folders) |
 | `--keep-json` | Leave the JSON files in place |
 | `--extract-to FOLDER` | Unpack onto another drive |
