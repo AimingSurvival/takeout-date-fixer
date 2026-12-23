@@ -3,7 +3,7 @@
 prepare_for_upload.py - turn a Google Takeout "Google Photos" folder into a
 clean folder of media files ready to re-upload to Google Photos.
 
-Pure Python 3.8+ standard library. Needs fix_takeout_dates.py next to it.
+Pure Python 3.9+ standard library. Needs fix_takeout_dates.py next to it.
 
 Steps
   1. Restore dates (same as fix_takeout_dates.py; --exif also writes EXIF/GPS).
@@ -12,7 +12,8 @@ Steps
                               photo in "Photos from YYYY" AND in album folders).
   4. Delete every JSON sidecar, metadata.json, leftover *_exiftool_tmp files,
      unmatched.txt, .html/.txt, Thumbs.db, desktop.ini, .DS_Store ... i.e.
-     everything that is not a photo or video.
+     everything that is not a photo or video. The JSON files are first saved
+     to a zip next to the folder (--no-json-backup to skip).
   5. Rename Pixel motion clips (.MV / .MP, really MP4) to .mp4 so Google Photos
      accepts them (--keep-ext to skip).
   6. Remove empty folders.
@@ -24,6 +25,9 @@ Usage
   python prepare_for_upload.py "D:\\Takeout\\Google Photos" --exif --dedupe
   python prepare_for_upload.py "D:\\Takeout\\Google Photos" --skip-dates --yes
 
+Only point it at the "Google Photos" folder: anything else in the tree (documents,
+game saves, ...) is a non-media file and would be deleted.
+
 Deletions are permanent. Run --dry-run first, and keep the original zips
 until the upload is done.
 """
@@ -31,6 +35,7 @@ import argparse
 import hashlib
 import os
 import sys
+import zipfile
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -81,6 +86,26 @@ def remove(path, dry_run, log):
         print(f"! Could not delete {ftd.show(path)}: {e}")
         log.pop()
         return False
+
+
+def backup_json(root, paths, where=None, extra=None):
+    """Zip the JSON files next to `root`, or in `where` (never overwrites).
+    extra: {name: text} added to the zip. Returns the zip path."""
+    extra = extra or {}
+    where = where or os.path.dirname(ftd.show(root).rstrip("\\/")) or root
+    base = os.path.join(where, "takeout_json_backup")
+    out, n = base + ".zip", 1
+    while os.path.exists(out):
+        out, n = f"{base}({n}).zip", n + 1
+    with zipfile.ZipFile(out, "x", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+        for p in paths:
+            z.write(p, p[len(root):].lstrip("\\/").replace("\\", "/"))
+        for name, text in extra.items():
+            z.writestr(name, text)
+    with zipfile.ZipFile(out) as z:
+        if z.testzip() or len(z.namelist()) != len(paths) + len(extra):
+            raise OSError("backup zip failed its check")
+    return out
 
 
 # ------------------------------------------------------------------ steps
@@ -183,6 +208,8 @@ def main():
                     help="delete byte-identical duplicate files (keeps one)")
     ap.add_argument("--keep-ext", action="store_true",
                     help="don't rename .MV/.MP motion clips to .mp4")
+    ap.add_argument("--no-json-backup", action="store_true",
+                    help="don't save the JSON files to a zip before deleting them")
     ap.add_argument("--yes", "-y", action="store_true", help="don't ask for confirmation")
     args = ap.parse_args()
 
@@ -230,6 +257,13 @@ def main():
         ans = input("\nPermanently delete the files above? Type 'yes' to continue: ")
         if ans.strip().lower() != "yes":
             sys.exit("Cancelled - nothing deleted.")
+
+    jsons = [p for p in junk if p.lower().endswith(".json")]
+    if jsons and not dry and not args.no_json_backup:
+        try:
+            print(f"JSON backup: {backup_json(root, jsons)} ({len(jsons)} files)")
+        except (OSError, zipfile.BadZipFile) as e:
+            sys.exit(f"! Could not back up the JSON files ({e}) - nothing deleted.")
 
     deleted = []
     for _label, files in plan:
