@@ -71,6 +71,20 @@ class Window(unittest.TestCase):
         self.app.choice.set("keep")
         self.assertEqual(self.app.main["text"], "Check")
 
+    def test_photos_without_json_are_offered(self):
+        os.remove(self.photo + ".json")
+        os.rename(self.photo, os.path.join(self.src, "P", "IMG_20200101_101010.png"))
+        self.app.path.set(self.src)
+        self.app.main.invoke()
+        self.wait()
+        self.assertEqual(self.app.main["text"], "Use these photos")
+        self.app.main.invoke()
+        self.wait()
+        self.assertEqual(self.app.main["text"], "Start", self.app.log)
+        self.app.main.invoke()
+        self.wait()
+        self.assertEqual(listing(self.app.result), ["P/IMG_20200101_101010.png"])
+
     def test_wrong_folder_is_explained(self):
         self.app.path.set(os.path.join(self.tmp.name, "nope"))
         self.app.main.invoke()

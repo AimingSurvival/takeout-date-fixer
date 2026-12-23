@@ -81,6 +81,7 @@ videos and external or network drives take longer, because every file is rewritt
 | `--dry-run` | Show the plan and time estimate, change nothing |
 | `--yes` | Don't ask |
 | `--keep-original` | Change nothing in your folder, make a corrected duplicate next to it (needs double the space) |
+| `--any-photos` | Also accept photos without Google's JSON files, such as an album from Google Drive: uses the date inside each file, else the one in its name. The window offers this by itself |
 | `--dedupe` | Also delete byte-identical copies, keeping one (Takeout puts album photos in two folders) |
 | `--keep-json` | Leave the JSON files in place |
 | `--extract-to FOLDER` | Unpack onto another drive |

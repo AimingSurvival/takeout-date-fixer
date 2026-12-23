@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -171,6 +172,36 @@ class KeepOriginal(unittest.TestCase):
             self.assertFalse([n for n in listing(d) if n.endswith("_tmp")])
 
 
+class AnyPhotos(unittest.TestCase):
+    NAME = "IMG_20200101_101010.png"
+
+    def test_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = write(d, "Album/" + self.NAME)
+            write(d, "Album/" + self.NAME + "-info.json", b'{"title": "x", "permissions": []}')
+            before = mtime(p)
+            self.assertIn("--any-photos", run(d, "--yes").stderr)
+            self.assertEqual(mtime(p), before)
+            r = run(d, "--yes", "--any-photos")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("INCOMPLETE", r.stdout)
+            self.assertEqual(time.strftime("%Y%m%d%H%M%S", time.localtime(mtime(p))), "20200101101010")
+            self.assertIn("Album/" + self.NAME + "-info.json", listing(d))
+
+    @unittest.skipUnless(EXIFTOOL, "needs ExifTool")
+    def test_date_inside_beats_the_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = write(d, "x/Family/" + self.NAME)
+            subprocess.run([EXIFTOOL, "-q", "-m", "-overwrite_original",
+                            "-DateTimeOriginal=2019:05:05 05:05:05", p], check=True)
+            src = os.path.join(d, "Al\u00e9 pics")                  # accents must work too
+            os.rename(os.path.join(d, "x"), src)
+            r = run(src, "--yes", "--any-photos", "--keep-original")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            new = os.path.join(src + " - fixed dates", "Family", self.NAME)
+            self.assertEqual(time.strftime("%Y%m%d%H%M%S", time.localtime(mtime(new))), "20190505050505")
+
+
 class Archives(unittest.TestCase):
     FILES = {"Takeout/Google Fotos/Fotos von 2017/a.png": PNG,
              "Takeout/Google Fotos/Family /b.png": PNG}
@@ -223,6 +254,15 @@ class Archives(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertNotIn("Traceback", r.stderr)
             self.assertFalse(os.path.exists(os.path.join(d, "Takeout-extracted")))
+
+    def test_drive_only_archive_left_alone(self):
+        for make, ext in ((self.zip, "zip"), (self.tgz, "tgz")):
+            with self.subTest(ext=ext), tempfile.TemporaryDirectory() as d:
+                make(os.path.join(d, "x-001." + ext),
+                     {"Takeout/Drive/a.jpg": PNG, "Takeout/Drive/a.jpg-info.json": b"{}"})
+                r = run(d, "--yes")
+                self.assertIn("no Google Photos", r.stdout)
+                self.assertEqual(listing(d), ["x-001." + ext])
 
     def test_unrelated_zip_ignored(self):
         with tempfile.TemporaryDirectory() as d:

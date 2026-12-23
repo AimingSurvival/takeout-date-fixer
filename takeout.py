@@ -85,6 +85,31 @@ def find_archives(folder):
             if os.path.isfile(p) and is_takeout_archive(p)]
 
 
+SIDECAR = re.compile(r"\.(jpe?g|png|gif|webp|heic|heif|mp4|mov|m4v|3gp|avi|mkv|dng|mv|mp)"
+                     r"(\.s[a-z-]*)?(\(\d+\))?\.json$", re.I)
+
+
+def drop_drive_only(archives):
+    """[] if none of the archives has a Google Photos JSON (e.g. a Google Drive export)."""
+    print("Looking inside the archives...")
+    for a in sorted(archives, key=os.path.getsize):
+        try:
+            if a.lower().endswith(".zip"):
+                with zipfile.ZipFile(a) as z:
+                    if any(SIDECAR.search(n) for n in z.namelist()):
+                        return archives
+            else:
+                with tarfile.open(a, "r|*") as t:
+                    if any(SIDECAR.search(m.name) for m in t):
+                        return archives
+        except (OSError, EOFError, zipfile.BadZipFile, tarfile.TarError):
+            return archives                 # damaged: unpacking explains it
+    print("These archives hold no Google Photos (maybe a Google Drive export), so they are left alone:")
+    for a in archives:
+        print(f"   {os.path.basename(a)}")
+    return []
+
+
 def sibling_parts(path):
     """All parts of the same export: takeout-...-001.zip -> -001, -002, ..."""
     folder, name = os.path.split(path)
@@ -342,6 +367,9 @@ def main():
     ap.add_argument("--yes", "-y", action="store_true", help="don't ask, just do it")
     ap.add_argument("--keep-original", action="store_true",
                     help="change nothing in your folder; make a corrected duplicate next to it")
+    ap.add_argument("--any-photos", action="store_true",
+                    help="also accept photos without Google's JSON files (e.g. from Google Drive): use the "
+                         "date inside each file, else the one in its name")
     ap.add_argument("--keep-json", action="store_true", help="leave the JSON files where they are")
     ap.add_argument("--dedupe", action="store_true", help="also delete byte-identical copies (keeps one)")
     ap.add_argument("--extract-to", metavar="FOLDER", help="unpack archives here instead of next to them")
@@ -371,6 +399,12 @@ def main():
         where = root = path
         photos, tree = find_photos(path)
         archives = find_archives(path)
+    any_photos = False
+    if not photos and args.any_photos:
+        photos = [(d, media, [], other) for d, media, _j, other in tree if media]
+        any_photos = bool(photos)
+    if not photos and archives:
+        archives = drop_drive_only(archives)
     if not photos and archives:
         if args.extract_to:
             where = ftd.long_path(args.extract_to)
@@ -393,9 +427,13 @@ def main():
         if media and any(is_our_backup(f) for e in tree for f in e[3]):
             sys.exit("\nNothing left to fix. An earlier run already corrected these photos.")
         sys.exit(f"\n! No Google Photos JSON files found ({media} photos/videos seen).\n"
-                 "  Either this isn't a Google Photos Takeout, or its JSON files were already removed.")
+                 "  Either this isn't a Google Photos Takeout, or its JSON files were already removed."
+                 + ("\n  To use the dates inside the photos and in their names instead, add --any-photos."
+                    if media else ""))
 
-    print(f"\nGoogle Photos folders: {len(photos)}")
+    if any_photos:
+        print("\nNo Google Photos JSON here: using the date inside each file, else the one in its name.")
+    print(f"\n{'Photo' if any_photos else 'Google Photos'} folders: {len(photos)}")
     for e in photos[:8]:
         print(f"   {ftd.show(e[0])}")
     if len(photos) > 8:
@@ -413,7 +451,12 @@ def main():
     # 2. preview -------------------------------------------------------------
     print("\n=== Preview (nothing is changed yet) ===")
     use_exif = ftd.setup_exiftool(args.exiftool, True)
-    plan = ftd.run(root, dry_run=True, verbose=False, write_unmatched=False, tree=photos)
+    inside = {}
+    if any_photos and use_exif:
+        print("Reading the dates inside videos and other files...")
+        inside = ftd.read_inside_dates([os.path.join(d, f) for d, media, _j, _o in photos for f in media
+                                        if ftd.ext_of(f) not in (".jpg", ".jpeg")])
+    plan = ftd.run(root, dry_run=True, verbose=False, write_unmatched=False, tree=photos, inside=inside)
     if not plan["total"]:
         sys.exit("\nNothing left to fix." if already else
                  "\n! Only JSON files here, no photos. The photos are in another part of the export.")
@@ -479,10 +522,11 @@ def main():
             r = rel(folder, root)
             return os.path.join(work, *r.split("/")) if r else work
         photos = [(moved(d), m, j, []) for d, m, j, _o in photos]
+        inside = {moved(p): ts for p, ts in inside.items()}
         chosen, root = {e[0] for e in photos}, work
     else:
         recover_interrupted(photos)
-    res = ftd.run(root, use_exif=use_exif, verbose=False, write_unmatched=False, tree=photos)
+    res = ftd.run(root, use_exif=use_exif, verbose=False, write_unmatched=False, tree=photos, inside=inside)
     if not res["exif_ok"]:
         sys.exit("\n! ExifTool could not write most of the files, so the JSON files were kept and\n"
                  "  nothing was deleted. See the errors above.")
