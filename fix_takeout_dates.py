@@ -39,7 +39,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".3gp", ".mts", ".m2ts",
              ".wmv", ".mpg", ".mpeg", ".webm", ".mp", ".mv"}
@@ -633,6 +633,42 @@ def _exiftool_chunk(chunk):
     return updated, errors
 
 
+def read_inside_dates(paths, workers=4, chunk_size=100):
+    """Dates inside videos, HEIC, PNG, ... read with ExifTool: {path: timestamp}."""
+    def read(chunk):
+        with tempfile.NamedTemporaryFile("w", suffix=".args", delete=False, encoding="utf-8") as af:
+            af.write("\n".join(["-json", "-charset", "filename=utf8", "-api", "QuickTimeUTC=1",
+                                "-api", "LargeFileSupport=1", "-d", "%s", "-DateTimeOriginal", "-CreateDate"]
+                               + [show(p) for p in chunk]))
+        try:
+            r = subprocess.run([EXIFTOOL, "-@", af.name], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            rows = json.loads(r.stdout or "[]")
+        except (OSError, ValueError):
+            rows = []
+        finally:
+            os.unlink(af.name)
+        by_name = {show(p).replace("\\", "/"): p for p in chunk}
+        out = {}
+        for row in rows:
+            for tag in ("DateTimeOriginal", "CreateDate"):
+                try:
+                    ts = int(row.get(tag))
+                except (TypeError, ValueError):       # missing or 0000:00:00
+                    continue
+                p = by_name.get(str(row.get("SourceFile")).replace("\\", "/"))
+                if p and 631152000 < ts < time.time() + 86400:      # 1990 .. now
+                    out[p] = ts
+                    break
+        return out
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for part in ex.map(read, [paths[i:i + chunk_size] for i in range(0, len(paths), chunk_size)]):
+            found.update(part)
+    return found
+
+
 def job_cost(path):
     """Work units for the progress display: bytes + a fixed cost per file."""
     try:
@@ -722,13 +758,15 @@ def exif_from_mtime(root, dry_run, workers):
 
 def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=False,
         delete_json=False, workers=None, verbose=True, write_unmatched=True,
-        exif_wanted=None, skip_unchanged=False, tree=None):
+        exif_wanted=None, skip_unchanged=False, tree=None, inside=None):
     """Restore dates under `root` (already passed through long_path_root).
     exif_wanted: EXIF was requested (even if ExifTool turned out unusable).
     tree: only work on these scan() entries instead of everything under `root`.
+    inside: {path: timestamp} already read from inside files (read_inside_dates).
     Returns a summary dict; 'exif_ok' is False if EXIF was wanted but not written."""
     if exif_wanted is None:
         exif_wanted = use_exif
+    tree_given = tree
     if tree is None:
         print("Scanning folders...")
         tree = scan(root)
@@ -757,6 +795,8 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
                 meta, source = global_meta(f, gindex), "json-other-folder"
                 if not meta:
                     meta, source = read_exif_date(path), "exif-in-file"
+                if not meta and inside and path in inside:
+                    meta = _meta(inside[path])
                 if not meta and filename_dates:
                     meta, source = (date_from_filename(f) or date_from_filename_extra(f)), "filename"
                 if not meta and folder_year:
@@ -860,7 +900,8 @@ def run(root, dry_run=False, use_exif=False, filename_dates=True, folder_year=Fa
           + ("  (listed in unmatched.txt)" if unmatched and write_unmatched else ""))
     print(f"JSON files             : {json_total}")
     print(f"   photo not found     : {json_orphans}")
-    if json_orphans > 0.05 * json_total or (unmatched and json_total < total * 0.8):
+    if json_orphans > 0.05 * json_total or (
+            unmatched and json_total < total * 0.8 and (json_total or tree_given is None)):
         print("\n! This export looks INCOMPLETE: "
               f"{json_orphans} JSON files describe photos that are not in this folder, and "
               f"there are {json_total} JSON files for {total} media files.\n"

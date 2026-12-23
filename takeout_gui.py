@@ -38,7 +38,7 @@ REPLACE = "Delete the wrong-date ones and keep only the correct-date photos"
 class App:
     def __init__(self, win, path=""):
         self.win, self.proc, self.lines, self.log = win, None, queue.Queue(), []
-        self.stopping, self.result, self.mode = False, "", None
+        self.stopping, self.result, self.mode, self.any_photos = False, "", None, False
         win.title("Takeout Date Fixer")
         win.configure(bg=BG)
         style = ttk.Style(win)
@@ -182,7 +182,12 @@ class App:
             self.path.set(os.path.normpath(p))
 
     # ----------------------------------------------------------------- work
+    def check_any(self):
+        self.any_photos = True
+        self.launch("check", ["--dry-run"], "Reading the dates inside the photos…")
+
     def check(self):
+        self.any_photos = False
         if not self.path.get().strip():
             self.say("Choose your Takeout folder first.", RED)
             return
@@ -204,6 +209,8 @@ class App:
         cmd = [sys.executable, "-u", os.path.join(HERE, "takeout.py"), self.path.get().strip().strip('"'), *args]
         if self.choice.get() == "keep":
             cmd.append("--keep-original")
+        if self.any_photos:
+            cmd.append("--any-photos")
         env = dict(os.environ, PYTHONIOENCODING="utf-8", TAKEOUT_GUI="1")
         how = dict(creationflags=subprocess.CREATE_NO_WINDOW) if os.name == "nt" else dict(start_new_session=True)
         self.lock(True)
@@ -266,6 +273,12 @@ class App:
         elif any(x.startswith("Nothing left to fix") for x in self.log):
             self.say("Nothing left to fix.", GREEN)
             self.summary = "These photos were already corrected by an earlier run."
+        elif any("add --any-photos" in x for x in self.log):
+            self.say("There are photos here, but no Google Photos JSON files.")
+            self.summary = ("Maybe they come from Google Drive, or the JSON files were removed.\n\n"
+                            "Their dates can still be corrected with the date inside each photo, or else the "
+                            "one in its name. Only do this if the folder holds just your photos.")
+            self.primary("Use these photos", self.check_any)
         elif code or (self.mode == "start" and not self.result):
             self.say("That didn't work. Nothing more was changed.", RED)
             first = next((i for i, x in enumerate(self.log) if x.startswith(("! ", "Traceback"))), 0)
