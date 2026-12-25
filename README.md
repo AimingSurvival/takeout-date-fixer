@@ -226,7 +226,8 @@ JSON can't be recovered this way, so re-extract the zips if you need it.
 python -m unittest discover -s tests -v
 ```
 
-There is no CI yet; the tests have been run on Windows only.
+GitHub Actions runs the tests on Windows, macOS and Linux after every push. Tests that need ExifTool or a screen are
+skipped where those are missing.
 
 ## License
 

@@ -13,7 +13,7 @@ try:
     import tkinter
     tkinter.Tk().destroy()
     import takeout_gui as g
-except (ImportError, tkinter.TclError, SystemExit):
+except (Exception, SystemExit):  # no tkinter, or no screen
     g = None
 
 
